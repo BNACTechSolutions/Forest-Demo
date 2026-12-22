@@ -82,16 +82,18 @@ models in sequence:
 
 1. **MegaDetector** — a wildlife-specialist detector that finds animals, people,
    and vehicles in the image and draws bounding boxes around them.
-2. **CLIP species classifier** — for each bounding box labelled "animal", CLIP
-   compares the crop against a vocabulary of ~220 wildlife species to identify
-   the most likely species, together with a confidence score.
+2. **SpeciesNet** — Google's camera-trap species classifier names the animal in
+   each box labelled "animal" (about 2,500 classes), then the server reports
+   a simple label with a confidence score.  Breeds and varieties are merged
+   (any dog → `dog`, any deer → `deer`), but different animals are not (a leopard
+   is never reported as `cat`, nor a wolf as `dog`).
 
 The result comes back as a list of detections, each with a species name and
 confidence score.
 
 **Night / infrared images** are handled automatically: if the image is dark
-(typical of night-time IR cameras), the AI applies image enhancement before
-classification and uses a slightly lower confidence threshold, because IR images
+(typical of night-time IR cameras), the AI brightens it before looking for
+animals and people, and uses a slightly lower confidence threshold, because IR images
 are inherently noisier.
 
 **AI failure handling:** if the AI server is unavailable or returns an error,
@@ -146,8 +148,8 @@ When the cohort window closes (60s timeout or 5-image cap), the server
 aggregates results across all images in the cohort:
 
 - **Species scoring** — detections from all images are pooled.  For each species
-  that appeared, the AI confidence scores are averaged.  The top 3 species by
-  average score are used.
+  that appeared, the AI confidence scores are averaged.  Every
+  species found is stored.
 - **Best image** — the image containing the highest-confidence detection is
   selected as the "best" image for display in the dashboard.
 - **Timing summary** — trigger time, internet connection timing, AI start/end times,
@@ -243,18 +245,15 @@ This is handled automatically by the AI pipeline:
 
 - If the top prediction confidence is below the threshold (adaptive for
   night/IR images) **or** the gap between the first and second species is too
-  small (a near-tie is unreliable), the species is recorded as `UNKNOWN` rather
-  than guessing.
+  small (a near-tie is unreliable), the animal is recorded as `unknown animal`
+  rather than guessing.
 - This prevents the dashboard from showing confidently-wrong species labels.
 
-### An animal is detected that is not on the client's allowed-species list
+### An animal is detected that is not on the client's species list
 
-The AI classifies against a global vocabulary of ~220 species.  After
-classification, the result is matched against the client's own species list.
-
-- If the species is in the list → stored under that species name.
-- If the species is not in the list but the AI is confident → stored as `UNKNOWN`.
-- If the AI is not confident enough → stored as `None` (no species label).
+It is still stored under its real label (e.g. `tiger`).  The backend looks up the
+client's severity for that label; if the client has not configured it, the priority
+is `LOW`.
 
 ### The camera sends a duplicate image (same trapId + captureTime)
 
@@ -282,6 +281,7 @@ cohort simply gains an extra copy to pick the best image from.
 | `AGGREGATION_WINDOW_MS` | How long (ms) to wait for more images before flushing a cohort | 60 000 (1 minute) |
 | `MAX_IMAGES_PER_EVENT` | Maximum images before forcing an early flush | 5 |
 | `AI_PROCESS_RETRIES` | Extra retry attempts when AI inference fails | 2 |
+| `AI_CONCURRENCY` | Images sent to the AI server at the same time; the rest wait in a queue | 1 |
 | `UPLOAD_RETRY_DELAY_MS` | Base delay (ms) between AI retry attempts | 5 000 |
 | `UPLOAD_ACK_IMMEDIATE` | `true` → respond 202 instantly, process in background | false |
 | `STRICT_PROTOCOL_VERSION` | `true` → reject devices with unknown protocol versions | false |
@@ -301,7 +301,7 @@ stakeholder expectations.
 | Modem connects to network | 5–10 seconds |
 | Image uploaded to Edge Server | 10–20 seconds |
 | Image stored in Cloudinary | +1–3 seconds |
-| AI analysis (MegaDetector + CLIP) | +3–15 seconds |
+| AI analysis (MegaDetector + SpeciesNet) | +3–15 seconds |
 | Server acknowledges device | ≈ 15–35 seconds from trigger |
 | Aggregation window closes | up to 60 seconds after last image |
 | Event written to database | immediately after cohort flush |

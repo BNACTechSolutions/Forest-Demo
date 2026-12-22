@@ -4,3 +4,8 @@
 venv
 node_modules
 models
+__pycache__/
+*.pyc
+*.log
+*.bak*
+*.pt

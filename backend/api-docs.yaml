@@ -61,7 +61,7 @@ paths:
         3. **Cloudinary upload** – the raw image is stored in Cloudinary under
            `camera-traps/{trapId}/`.  A thumbnail (800 × 600) is derived eagerly.
         4. **AI inference** – the image is forwarded to the AI server
-           (MegaDetector + CLIP species classifier).  Up to
+           (MegaDetector + SpeciesNet species classifier).  Up to
            `AI_PROCESS_RETRIES + 1` attempts are made with exponential-style back-off.
            On total AI failure the image is still stored but a
            `HUMAN_INTERVENTION_REQUIRED` warning is attached and manual review

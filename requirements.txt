@@ -7,7 +7,7 @@ python-multipart>=0.0.6
 pillow>=10.0.0
 numpy>=1.24.0
 torch>=2.0.0
-open-clip-torch>=2.20.0
+speciesnet==5.0.6        # Google SpeciesNet species classifier (Apache-2.0)
 opencv-python>=4.9.0
 # MegaDetector v5 is loaded via torch.hub (ultralytics/yolov5) — no extra pip package required
 

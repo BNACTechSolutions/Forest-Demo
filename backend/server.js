@@ -99,6 +99,27 @@ const HUMAN_INTERVENTION_WARNING = 'HUMAN_INTERVENTION_REQUIRED: AI processing f
 const aggregations = new Map(); // aggKey (clientId:trapId:triggerTime) -> { trapId, images: [], timer }
 const inFlightUploads = new Map(); // uploadKey -> { trapId, clientId, captureTime, startedAt, stage }
 
+// Requests sent to the AI server at once. The rest wait here, so waiting time does not
+// count against the AI request timeout and slow periods do not trigger needless retries.
+const AI_CONCURRENCY = Math.max(1, Number(process.env.AI_CONCURRENCY) || 1);
+let aiActive = 0;
+const aiWaiting = [];
+
+const withAiSlot = async (task) => {
+  if (aiActive >= AI_CONCURRENCY) {
+    await new Promise((resolve) => aiWaiting.push(resolve)); // slot is handed over on release
+  } else {
+    aiActive += 1;
+  }
+  try {
+    return await task();
+  } finally {
+    const next = aiWaiting.shift();
+    if (next) next();
+    else aiActive -= 1;
+  }
+};
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const normalizeImgType = (value) => {
@@ -126,7 +147,7 @@ const _logLevel = process.env.LOG_LEVEL
   : (process.env.NODE_ENV === 'production' ? 'info' : 'debug');
 const _isDev = _logLevel === 'debug';
 
-const createLogger = (correlationId, _deprecated = {}) => {
+const createLogger = (correlationId) => {
   const prefix = `[${correlationId}]`;
   const ts = () => new Date().toISOString();
   return {
@@ -156,7 +177,7 @@ const finalizeAggregation = async (aggKey) => {
   const trapId = agg.trapId;
   clearTimeout(agg.timer);
   const correlationId = agg.images[0]?.correlationId || generateCorrelationId();
-  const log = createLogger(correlationId, { trapId });
+  const log = createLogger(correlationId);
   log.info(`Finalising event — ${agg.images.length} image(s) collected for trap ${trapId}`);
   log.debug(`Aggregation key: ${aggKey}`);
   try {
@@ -215,15 +236,16 @@ const finalizeAggregation = async (aggKey) => {
       return b[1].count - a[1].count;
     });
 
-    const aggregatedDetections = speciesEntries.slice(0, 3).map(([species, s]) => ({
+    const aggregatedDetections = speciesEntries.map(([species, s]) => ({
       species,
       aggregatedScore: Number((s.score / s.count || 0).toFixed(4)),
       count: s.count,
     }));
 
-    // Choose best detection example for bbox/mask if available
+    // Best image = the photo where the top species was seen with the highest confidence
     const bestSpecies = speciesEntries[0]?.[0] || 'Unknown';
-    const bestExample = speciesEntries[0]?.[1]?.examples?.[0] ?? null;
+    const bestExample = (speciesEntries[0]?.[1]?.examples || [])
+      .reduce((best, ex) => (!best || ex.score > best.score ? ex : best), null);
     const bestImageIndex = bestExample?.imageIndex ?? 0;
 
     const eventStart = images[0].serverReceiptTime || images[0].captureTime || images[0].processingTime;
@@ -286,15 +308,10 @@ const finalizeAggregation = async (aggKey) => {
         isBest: idx === bestImageIndex
       })),
       clientId: clientInfo.clientId,
-      clientName: clientInfo.clientName || null,
-      location: clientInfo.location || null,
-      project: clientInfo.project || null,
-      temperatureValues: images.map((i) => i.temperature).filter((t) => t != null),
+      temperature: images.find((i) => i.temperature != null)?.temperature?.toString() ?? null,
       imgType,
       totalImagesReceived: images.length,
       aggregatedDetections,
-      bestSpecies: bestSpecies,
-      bestExample,
       // compatibility: expose top-level detections-summary similar to single-upload
       totalDetections: aggregatedDetections.length,
       detections: aggregatedDetections.map(d => ({ species: d.species, confidence: d.aggregatedScore, count: d.count })),
@@ -303,23 +320,21 @@ const finalizeAggregation = async (aggKey) => {
       publicId: images[bestImageIndex]?.publicId || images[0].publicId,
       thumbnailUrl: images[bestImageIndex]?.thumbnailUrl || images[0].thumbnailUrl,
       warnings: images.flatMap((i) => i.warnings || []),
-      metadataParseErrors: images.map((i) => i.metadataParseError).filter(Boolean),
-      createdAt: new Date().toISOString(),
     };
 
     if (!process.env.BFF_STORE_URL) {
       log.warn('BFF_STORE_URL is not configured — event will not be stored to backend');
     } else {
       try {
-        log.debug(`Sending event to backend — ${images.length} image(s), top species: ${finalPayload.bestSpecies}`);
+        log.debug(`Sending event to backend — ${images.length} image(s), top species: ${bestSpecies}`);
         await axios.post(process.env.BFF_STORE_URL, finalPayload, {
           timeout: 15000,
           headers: { 'x-correlation-id': correlationId },
         });
-        log.info(`Event stored to backend — trap: ${trapId}, images: ${images.length}, top species: ${finalPayload.bestSpecies}`);
+        log.info(`Event stored to backend — trap: ${trapId}, images: ${images.length}, top species: ${bestSpecies}`);
       } catch (postErr) {
         log.error(`Backend rejected event — HTTP ${postErr.response?.status || 'unknown'}: ${postErr.message}`);
-        log.debug(`Rejected payload: trapId=${finalPayload.trapId}, images=${finalPayload.totalImagesReceived}, detections=${finalPayload.totalDetections}, top species=${finalPayload.bestSpecies}`);
+        log.debug(`Rejected payload: trapId=${finalPayload.trapId}, images=${finalPayload.totalImagesReceived}, detections=${finalPayload.totalDetections}, top species=${bestSpecies}`);
       }
     }
   } catch (err) {
@@ -363,7 +378,7 @@ const addImageToAggregation = (aggKey, trapId, clientInfo, perImage, { flushImme
 
   agg.images.push({ clientInfo, ...perImage });
   const secondsRemaining = Math.max(Math.round((agg.finalizeAt - Date.now()) / 1000), 0);
-  const aggLog = createLogger(perImage.correlationId || aggKey, { trapId });
+  const aggLog = createLogger(perImage.correlationId || aggKey);
   aggLog.info(`Image ${agg.images.length} added to event group — will flush in ${secondsRemaining}s`);
   aggLog.debug(`Aggregation key: ${aggKey}`);
   if (flushImmediately || agg.images.length >= MAX_IMAGES_PER_EVENT) {
@@ -433,8 +448,8 @@ const uploadToCloudinary = (buffer, originalName, trapId) => {
 // ====================
 // Main Route
 // ====================
-const processUploadImage = async ({ trapId, clientId: ctClientId, captureTime, temperature, imgType, metadata, fileBuffer, fileName, serverReceiptTime, validatedClientInfo, protocolVersion, correlationId }) => {
-  const log = createLogger(correlationId, { trapId });
+const processUploadImage = async ({ trapId, clientId: ctClientId, captureTime, temperature, imgType, metadata, fileBuffer, fileName, serverReceiptTime, validatedClientInfo, correlationId }) => {
+  const log = createLogger(correlationId);
   log.info(`New image upload from trap ${trapId} — capture time: ${captureTime}`);
   log.debug(`Client ID from device: ${ctClientId}`);
   const isTrialUpload = imgType === 'T';
@@ -444,7 +459,6 @@ const processUploadImage = async ({ trapId, clientId: ctClientId, captureTime, t
 
   // 2. Parse detailed timing metadata
   let timing = {};
-  let metadataParseError = null;
 
   if (metadata) {
     try {
@@ -460,7 +474,6 @@ const processUploadImage = async ({ trapId, clientId: ctClientId, captureTime, t
       log.debug(`Metadata parsed — trigger time: ${timing.triggerTime}, capture time: ${timing.captureTimeDevice}`);
     } catch (e) {
       log.warn(`Metadata could not be parsed: ${e.message}`);
-      metadataParseError = e.message;
     }
   }
 
@@ -480,7 +493,6 @@ const processUploadImage = async ({ trapId, clientId: ctClientId, captureTime, t
   // Step 2: Cloudinary upload
   log.debug('Uploading image to Cloudinary...');
   const clResult = await uploadToCloudinary(fileBuffer, fileName, trapId);
-  const cloudinaryUploadTime = new Date().toISOString();
   const imageUrl = clResult.secure_url;
   const publicId = clResult.public_id;
   const thumbnailUrl = cloudinary.url(publicId, {
@@ -540,7 +552,6 @@ const processUploadImage = async ({ trapId, clientId: ctClientId, captureTime, t
       ],
       detections: [],
       aggregatedDetections: [],
-      createdAt: new Date().toISOString(),
     };
 
     if (!process.env.BFF_STORE_URL) {
@@ -574,78 +585,45 @@ const processUploadImage = async ({ trapId, clientId: ctClientId, captureTime, t
   }
 
   // Step 3: AI inference with retry loop (retries AI only, not Cloudinary upload)
-  let aiResponse = null;
-  let aiError = null;
   const maxAiAttempts = Math.max(1, AI_PROCESS_RETRIES + 1);
   const aiRequestSentAt = new Date().toISOString();
-  let aiResponseReceivedAt = null;
-  let aiTimings = null;
+  let aiResponse = null;
+  let aiError = null;
 
-  if (isTrialUpload) {
-    aiResponseReceivedAt = aiRequestSentAt;
-    aiTimings = {
-      requestSentAt: aiRequestSentAt,
-      responseReceivedAt: aiResponseReceivedAt,
-      durationMs: 0,
-      status: 'skipped',
-      attempts: 0,
-    };
-    aiResponse = { data: { detections: [], warnings: [] } };
-    log.info('Trial upload detected — skipping AI inference entirely');
-  } else {
-    for (let attempt = 1; attempt <= maxAiAttempts; attempt += 1) {
-      const form = new FormData();
-      form.append("file", fileBuffer, fileName || "capture.jpg");
-      form.append("client_id", clientInfo.clientId);
-      form.append("run_sam", "false");
-      form.append("detector_threshold", "0.30");
-      form.append("topk_species", "3");
+  for (let attempt = 1; attempt <= maxAiAttempts; attempt += 1) {
+    const form = new FormData();
+    form.append("file", fileBuffer, fileName || "capture.jpg");
+    form.append("detector_threshold", "0.30");
+    form.append("topk_species", "3");
 
-      log.debug(`Sending image to AI server (attempt ${attempt} of ${maxAiAttempts})`);
-      try {
-        aiResponse = await axios.post(process.env.AI_SERVER_URL, form, {
-          headers: { ...form.getHeaders(), 'x-correlation-id': correlationId },
-          timeout: 90000,
-        });
-        aiResponseReceivedAt = new Date().toISOString();
-        aiTimings = {
-          requestSentAt: aiRequestSentAt,
-          responseReceivedAt: aiResponseReceivedAt,
-          durationMs: new Date(aiResponseReceivedAt) - new Date(aiRequestSentAt),
-          status: 'ok',
-          attempts: attempt,
-        };
-        log.debug(`AI server responded in ${aiTimings.durationMs}ms (attempt ${attempt})`);
-        break;
-      } catch (err) {
-        aiError = err;
-        const lastAttempt = attempt === maxAiAttempts;
-        log.warn(`AI attempt ${attempt}/${maxAiAttempts} failed: ${err?.message || 'unknown error'}`);
-        if (!lastAttempt) {
-          await sleep(UPLOAD_RETRY_DELAY_MS * attempt);
-        }
+    log.debug(`Sending image to AI server (attempt ${attempt} of ${maxAiAttempts})`);
+    try {
+      aiResponse = await withAiSlot(() => axios.post(process.env.AI_SERVER_URL, form, {
+        headers: { ...form.getHeaders(), 'x-correlation-id': correlationId },
+        timeout: 90000,
+      }));
+      log.debug(`AI server responded in ${Date.now() - Date.parse(aiRequestSentAt)}ms (attempt ${attempt})`);
+      break;
+    } catch (err) {
+      aiError = err;
+      log.warn(`AI attempt ${attempt}/${maxAiAttempts} failed: ${err?.message || 'unknown error'}`);
+      if (attempt < maxAiAttempts) {
+        await sleep(UPLOAD_RETRY_DELAY_MS * attempt);
       }
     }
   }
+  const aiDurationMs = Date.now() - Date.parse(aiRequestSentAt);
 
-  if (!aiResponse) {
-    aiResponseReceivedAt = new Date().toISOString();
-    aiTimings = {
-      requestSentAt: aiRequestSentAt,
-      responseReceivedAt: aiResponseReceivedAt,
-      durationMs: new Date(aiResponseReceivedAt) - new Date(aiRequestSentAt),
-      status: 'error',
-      attempts: maxAiAttempts,
-      error: aiError?.response?.data || aiError?.message || 'AI error',
-    };
-    aiResponse = { data: { detections: [], warnings: [HUMAN_INTERVENTION_WARNING, String(aiTimings.error)] } };
+  const aiSucceeded = Boolean(aiResponse);
+  if (!aiSucceeded) {
+    const aiErrorDetail = aiError?.response?.data?.detail || aiError?.message || 'AI error';
+    aiResponse = { data: { detections: [], warnings: [HUMAN_INTERVENTION_WARNING, String(aiErrorDetail)] } };
+    log.warn(`AI analysis failed after all ${maxAiAttempts} attempt(s) — event will be stored without AI detections`);
   }
 
   const { detections = [], warnings = [] } = aiResponse.data;
   const processingTime = new Date().toISOString();
-  if (aiTimings?.status === 'error') {
-    log.warn(`AI analysis failed after all ${maxAiAttempts} attempt(s) — event will be stored without AI detections`);
-  } else {
+  if (aiSucceeded) {
     log.info(`AI analysis complete — ${detections.length} detection(s) identified`);
   }
 
@@ -664,20 +642,15 @@ const processUploadImage = async ({ trapId, clientId: ctClientId, captureTime, t
   };
 
   const delays = {
-    triggerToCapture: calculateDelayMs(timing.triggerTime, timing.captureTimeDevice),
-    captureToInternetConnectionStart: calculateDelayMs(timing.captureTimeDevice, timing.internetConnectionStartTime),
     internetConnectionStartToConnected: calculateDelayMs(timing.internetConnectionStartTime, timing.internetConnectedTime),
-    internetConnectedToProcessing: calculateDelayMs(timing.internetConnectedTime, processingTime),
     totalDeviceToProcessing: calculateDelayMs(timing.triggerTime, processingTime),
   };
 
   // Queue image into per-client+trap+trigger aggregation for final event write.
-  const effectiveClientId = ctClientId;
-  const aggKey = `${effectiveClientId}:${trapId}:${imgType}:${timing.triggerTime}`;
+  const aggKey = `${ctClientId}:${trapId}:${imgType}:${timing.triggerTime}`;
   log.debug(`Queuing image for event grouping — key: ${aggKey}`);
   addImageToAggregation(aggKey, trapId, clientInfo, {
     correlationId,
-    protocolVersion: protocolVersion || DEFAULT_PROTOCOL_VERSION,
     captureTime,
     processingTime,
     serverReceiptTime,
@@ -687,32 +660,22 @@ const processUploadImage = async ({ trapId, clientId: ctClientId, captureTime, t
     thumbnailUrl,
     detectionsRaw: detections,
     warnings,
-    metadataParseError,
     temperature: tempValue,
     imgType,
     imageSizeBytes: fileBuffer?.length || 0,
-    processingDelaySeconds: delays.totalDeviceToProcessing,
     deviceTimings: {
       triggerTime: timing.triggerTime,
-      captureTimeDevice: timing.captureTimeDevice,
       internetConnectionStartTime: timing.internetConnectionStartTime,
       internetConnectedTime: timing.internetConnectedTime,
       dataInitiationTime: timing.dataInitiationTime,
       dataTransferInitiationTime: timing.dataTransferInitiationTime,
     },
-    aiTimings: aiTimings || null,
-    processingStages: {
-      cloudinaryUploadTime: cloudinaryUploadTime || null,
-      aiRequestSentAt: aiRequestSentAt || null,
-      aiResponseReceivedAt: aiResponseReceivedAt || null,
-    },
   }, { flushImmediately: false });
 
-  const totalDelay = delays.totalDeviceToProcessing ?? Math.round((aiTimings?.durationMs || 0) / 1000);
+  const totalDelay = delays.totalDeviceToProcessing ?? Math.round(aiDurationMs / 1000);
   log.info(`Image processing complete — ${detections.length} detection(s), total delay: ${totalDelay}s`);
   return {
     imageUrl,
-    correlationId,
     detections: detections.length,
     processingDelaySeconds: totalDelay,
     timingFeedback: {
@@ -795,7 +758,6 @@ const uploadHandler = async (req, res) => {
       temperature,
       imgType,
       metadata,
-      protocolVersion: versionInfo.effectiveVersion,
       correlationId,
       fileBuffer: Buffer.from(file.buffer),
       fileName: file.originalname || "capture.jpg",
