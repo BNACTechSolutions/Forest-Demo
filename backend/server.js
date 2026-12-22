@@ -301,7 +301,8 @@ const finalizeAggregation = async (aggKey) => {
     const bestSpecies = speciesEntries[0]?.[0] || 'Unknown';
     const bestExample = (speciesEntries[0]?.[1]?.examples || [])
       .reduce((best, ex) => (!best || ex.score > best.score ? ex : best), null);
-    const bestImageIndex = bestExample?.imageIndex ?? 0;
+    // Nothing detected: no best image (null). images[0] still serves as the thumbnail below.
+    const bestImageIndex = bestExample?.imageIndex ?? null;
 
     const eventStart = images[0].serverReceiptTime || images[0].captureTime || images[0].processingTime;
     const eventEnd = images[images.length - 1].processingTime;
