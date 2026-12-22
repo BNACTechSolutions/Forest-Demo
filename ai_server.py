@@ -94,6 +94,14 @@ if os.getenv("TORCH_NUM_THREADS"):
 
 DEVICE = os.getenv("INFERENCE_DEVICE") or ("cuda" if torch.cuda.is_available() else "cpu")
 
+# oneDNN (mkldnn) is extremely slow or fails on CPUs without AVX, e.g. a generic "QEMU Virtual CPU".
+# DISABLE_MKLDNN: "auto" (default: off only on such CPUs), "1" always off, "0" always on.
+_mkldnn_setting = os.getenv("DISABLE_MKLDNN", "auto").strip().lower()
+_cpu_capability = torch.backends.cpu.get_cpu_capability()
+if DEVICE == "cpu" and (_mkldnn_setting in ("1", "true") or (_mkldnn_setting == "auto" and _cpu_capability == "DEFAULT")):
+    torch.backends.mkldnn.enabled = False
+logger.info("CPU capability %s, oneDNN %s", _cpu_capability, "on" if torch.backends.mkldnn.enabled else "off")
+
 # ── Detector ──────────────────────────────────────────────────────────────────
 DETECTOR_MODEL_PATH = (
     os.getenv("DETECTOR_MODEL_PATH")
