@@ -18,6 +18,58 @@ const __dirname = dirname(__filename);
 
 dotenv.config();
 
+// Shared secret for device ingest + BFF forwarding.
+// Set DEVICE_API_KEY in env (same value as Forest-BFF-Frontend).
+const DEVICE_API_KEY = process.env.DEVICE_API_KEY || '';
+// Optional override for debug endpoints; falls back to DEVICE_API_KEY.
+const DEBUG_API_KEY = process.env.DEBUG_API_KEY || DEVICE_API_KEY;
+
+const extractDeviceApiKey = (req) => {
+  const headerKey = req.get('x-device-api-key');
+  if (headerKey) return headerKey.trim();
+  const authHeader = req.get('authorization') || '';
+  const bearerMatch = authHeader.match(/^Bearer\s+(.+)$/i);
+  const apiKeyMatch = authHeader.match(/^ApiKey\s+(.+)$/i);
+  return (bearerMatch?.[1] || apiKeyMatch?.[1] || '').trim() || null;
+};
+
+const requireDeviceApiKey = (req, res, next) => {
+  const isProduction = process.env.NODE_ENV === 'production';
+  if (!DEVICE_API_KEY) {
+    if (isProduction) {
+      console.error('DEVICE_API_KEY is not configured — rejecting upload (fail closed)');
+      return res.status(503).json({ error: 'Device API authentication is not configured' });
+    }
+    console.warn('DEVICE_API_KEY is not set — allowing request in non-production');
+    return next();
+  }
+  const provided = extractDeviceApiKey(req);
+  if (!provided || provided !== DEVICE_API_KEY) {
+    return res.status(401).json({ error: 'Unauthorized: invalid or missing device API key' });
+  }
+  return next();
+};
+
+const requireDebugApiKey = (req, res, next) => {
+  // Return 404 when no debug/device key is configured (hide endpoint existence)
+  if (!DEBUG_API_KEY) {
+    return res.status(404).json({ error: 'Not found' });
+  }
+  const provided = extractDeviceApiKey(req);
+  if (!provided || provided !== DEBUG_API_KEY) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+  return next();
+};
+
+const bffAuthHeaders = (extra = {}) => {
+  const headers = { ...extra };
+  if (DEVICE_API_KEY) {
+    headers['X-Device-Api-Key'] = DEVICE_API_KEY;
+  }
+  return headers;
+};
+
 // ====================
 // Cloudinary Config
 // ====================
@@ -165,7 +217,10 @@ const lookupTrapClientInfo = async (clientId, trapId, { correlationId, log } = {
   const { data: clientInfo } = await axios.post(
     process.env.BFF_CLIENT_LOOKUP_URL,
     { clientId, trapId },
-    { timeout: 8000, headers: correlationId ? { 'x-correlation-id': correlationId } : {} }
+    {
+      timeout: 8000,
+      headers: bffAuthHeaders(correlationId ? { 'x-correlation-id': correlationId } : {}),
+    }
   );
   log?.info(`Trap found — client: ${clientInfo?.clientId || 'unknown'}, id: ${trapId}`);
   return clientInfo;
@@ -329,7 +384,7 @@ const finalizeAggregation = async (aggKey) => {
         log.debug(`Sending event to backend — ${images.length} image(s), top species: ${bestSpecies}`);
         await axios.post(process.env.BFF_STORE_URL, finalPayload, {
           timeout: 15000,
-          headers: { 'x-correlation-id': correlationId },
+          headers: bffAuthHeaders({ 'x-correlation-id': correlationId }),
         });
         log.info(`Event stored to backend — trap: ${trapId}, images: ${images.length}, top species: ${bestSpecies}`);
       } catch (postErr) {
@@ -406,13 +461,13 @@ const getAggregationSnapshot = () => {
   };
 };
 
-// Debug endpoint to inspect current aggregations and in-flight uploads
-app.get('/debug/aggregations', (req, res) => {
+// Debug endpoint to inspect current aggregations and in-flight uploads (requires DEVICE_API_KEY or DEBUG_API_KEY)
+app.get('/debug/aggregations', requireDebugApiKey, (req, res) => {
   res.json(getAggregationSnapshot());
 });
 
 // Alias endpoint for convenience
-app.get('/aggregations', (req, res) => {
+app.get('/aggregations', requireDebugApiKey, (req, res) => {
   res.json(getAggregationSnapshot());
 });
 
@@ -562,7 +617,7 @@ const processUploadImage = async ({ trapId, clientId: ctClientId, captureTime, t
       log.info('Trial upload detected — sending directly to backend without AI or aggregation');
       await axios.post(process.env.BFF_STORE_URL, trialPayload, {
         timeout: 15000,
-        headers: { 'x-correlation-id': correlationId },
+        headers: bffAuthHeaders({ 'x-correlation-id': correlationId }),
       });
       log.info(`Trial event stored to backend — trap: ${trapId}`);
       return {
@@ -837,7 +892,7 @@ const uploadHandler = async (req, res) => {
   }
 };
 
-app.post(["/upload", "/api/v1/upload"], upload.single("image"), uploadHandler);
+app.post(["/upload", "/api/v1/upload"], requireDeviceApiKey, upload.single("image"), uploadHandler);
 
 // ====================
 // Device Status & Time Sync
@@ -893,7 +948,10 @@ const dailyStatusHandler = async (req, res) => {
         const response = await axios.post(
           process.env.BFF_DAILY_STATUS_URL,
           req.body,
-          { timeout: 10000, headers: { 'x-correlation-id': correlationId } }
+          {
+            timeout: 10000,
+            headers: bffAuthHeaders({ 'x-correlation-id': correlationId }),
+          }
         );
         log.info(`Daily status forwarded to backend successfully`);
         return res.status(201).json({ ...response.data, correlationId, serverTime });
@@ -923,7 +981,7 @@ const dailyStatusHandler = async (req, res) => {
   }
 };
 
-app.post(["/daily_status", "/api/v1/daily_status"], express.json(), dailyStatusHandler);
+app.post(["/daily_status", "/api/v1/daily_status"], requireDeviceApiKey, express.json(), dailyStatusHandler);
 
 // GET /time_sync - return current UTC timestamp for camera trap time synchronization
 const timeSyncHandler = (req, res) => {

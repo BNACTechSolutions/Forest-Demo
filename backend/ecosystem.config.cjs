@@ -1,19 +1,37 @@
+/**
+ * PM2 ecosystem for Forest-Demo edge ingest + BioCLIP AI.
+ * Secrets/config come from backend/.env and ../.env via dotenv.
+ *
+ * Start / reload:
+ *   pm2 start ecosystem.config.cjs
+ *   pm2 reload ecosystem.config.cjs --update-env
+ */
 module.exports = {
   apps: [
     {
-      name: "camera-backend",
-      script: "server.js",
-      cwd: "/root/Forest-Demo/backend",
+      name: 'camera-backend',
+      script: 'server.js',
+      cwd: '/root/Forest-Demo/backend',
+      instances: 1,
+      exec_mode: 'fork',
+      watch: false,
+      max_memory_restart: '512M',
       env: {
-        NODE_ENV: "production",
+        NODE_ENV: 'production',
         PORT: 3003,
-        AI_SERVER_URL: "http://localhost:3002/identify",
-        BFF_CLIENT_LOOKUP_URL: "https://backend.chakhyudemo.com/api/traps/lookup",
-        BFF_STORE_URL: "https://backend.chakhyudemo.com/api/detection",
-        CLOUDINARY_CLOUD_NAME: "dt8bmvetv",
-        CLOUDINARY_API_KEY: "826156558475825",
-        CLOUDINARY_API_SECRET: "pTiFFbrL-CWTmwmsdxk2w9bNw0w"
-      }
-    }
-  ]
-}
+      },
+    },
+    {
+      name: 'bioclip-api',
+      cwd: '/root/Forest-Demo',
+      script: '/root/Forest-Demo/venv/bin/python',
+      args: '-m uvicorn bioclip_server:app --host 0.0.0.0 --port 3002 --workers 1',
+      interpreter: 'none',
+      watch: false,
+      max_memory_restart: '2G',
+      env: {
+        NODE_ENV: 'production',
+      },
+    },
+  ],
+};
